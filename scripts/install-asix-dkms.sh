@@ -78,9 +78,16 @@ dkms add -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms build -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms install -m "$PKG_NAME" -v "$PKG_VERSION"
 
-echo "==> Installing ASIX blacklist, udev proprietary mode rule, and stability modprobe options..."
-install -m 0644 "${SRC_DIR}/ax_usb_nic_blacklist.conf" /etc/modprobe.d/ax_usb_nic_blacklist.conf
-install -m 0644 "${SRC_DIR}/50-ax_usb_nic.rules" /etc/udev/rules.d/50-ax_usb_nic.rules
+echo "==> Installing clean LF ASIX blacklist, udev proprietary mode rule, and stability modprobe options..."
+# Upstream ASIX v4.1.0 ships CRLF (\r\n) in ax_usb_nic_blacklist.conf and 50-ax_usb_nic.rules,
+# which silently breaks modprobe blacklisting on Linux (parses "ax88179_178a\r").
+cat > /etc/modprobe.d/ax_usb_nic_blacklist.conf <<'EOF'
+blacklist ax88179_178a
+install ax88179_178a /bin/false
+EOF
+chmod 0644 /etc/modprobe.d/ax_usb_nic_blacklist.conf
+tr -d '\r' < "${SRC_DIR}/50-ax_usb_nic.rules" > /etc/udev/rules.d/50-ax_usb_nic.rules
+chmod 0644 /etc/udev/rules.d/50-ax_usb_nic.rules
 install -m 0644 "${REPO_ROOT}/modprobe/ax88179-stability.conf" /etc/modprobe.d/ax88179-stability.conf
 depmod -a
 

@@ -78,6 +78,9 @@ Auditing `ASIXElectronics/asix-usb-nic-linux-driver` revealed four bugs that we 
 5. **NAPI budget overrun in `ax_tx_poll_qx()` (`ax_main.c:1519`, caught live on Linux `6.12.121`)**:
    Because `ax_tx_bottom()` increments `*work_done += desc->skb_num` per aggregated TX descriptor before checking `*work_done >= budget`, `ax_tx_poll_qx()` can return values exceeding `budget` (observed live: `NAPI poll function ax_tx_poll_q0 returned 84, exceeding its budget of 64`). Fixed by clamping to `return min(work_done, budget);`.
 
+6. **CRLF breaks `modprobe` blacklisting (`ax_usb_nic_blacklist.conf` & `50-ax_usb_nic.rules`, caught on cold reboot)**:
+   ASIX's repository ships Windows `\r\n` line endings in `ax_usb_nic_blacklist.conf` (`blacklist ax88179_178a\r\n`). On Debian/Linux `kmod`, `modprobe` parses the trailing `\r` as part of the module name, so `ax88179_178a` is **never blacklisted** and silently reclaims the dongle on every cold reboot. Our installer writes clean LF `blacklist ax88179_178a` + `install ax88179_178a /bin/false` and strips `\r` from `50-ax_usb_nic.rules`.
+
 ## 5. Honest Assessment: Does USB Reset Always Heal?
 
 - **Driver wedge / MAC TX FIFO wedge (`DriverWedge`)**: **Yes** — USB sysfs `authorized 0 -> 1` re-enumerates the device, runs `ax88179_reset` + `ax88179_link_reset` (draining `0x81/0x8c`), and recovers cleanly in ~6 seconds.
