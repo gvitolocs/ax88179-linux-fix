@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Escalating self-healing watchdog for ASIX AX88179 (0b95:1790) USB Gigabit NICs.
+# Formally verified in spec/NicWatchdog.tla and spec/AX88179Driver.tla.
+#
+# Escalation ladder after FAIL_THRESHOLD consecutive dual-target LAN probe misses:
+#   Level 1: USB sysfs authorized 0 -> 1 (heals driver / MAC TX FIFO wedges)
+#   Level 2: USBDEVFS_RESET ioctl + kernel module reload (heals endpoint stalls)
+#   Level 3: Cooldown-guarded graceful reboot (heals silicon lockups that
+#            survive software USB resets), guarded by MIN_UPTIME_SEC and
+#            persistent REBOOT_COOLDOWN_SEC to prevent boot loops.
+
+CONFIG_FILE="${WATCHDOG_CONFIG:-/etc/default/nespc-nic-watchdog}"
+if [[ -r "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+USB_VID="${USB_VID:-0b95}"
+USB_PID="${USB_PID:-1790}"
+IFACE="${IFACE:-}"
+TARGETS="${TARGETS:-192.168.178.1 192.168.178.46}"
+FAIL_THRESHOLD="${FAIL_THRESHOLD:-3}"
+MIN_UPTIME_SEC="${MIN_UPTIME_SEC:-600}"
+REBOOT_COOLDOWN_SEC="${REBOOT_COOLDOWN_SEC:-1800}"
+POST_RESET_SETTLE_SEC="${POST_RESET_SETTLE_SEC:-15}"
+STATE_DIR="${STATE_DIR:-/var/lib/nespc-nic-watchdog}"
+LOG_FILE="${LOG_FILE:-/var/log/nespc-nic-watchdog.log}"
+
+# Test hooks (overridable by tests/watchdog.test.sh)
+PROBE_CMD="${PROBE_CMD:-}"
+LEVEL1_CMD="${LEVEL1_CMD:-}"
+LEVEL2_CMD="${LEVEL2_CMD:-}"
+REBOOT_CMD="${REBOOT_CMD:-systemctl reboot}"
+NOW_EPOCH_CMD="${NOW_EPOCH_CMD:-}"
+UPTIME_SEC_CMD="${UPTIME_SEC_CMD:-}"
+
+mkdir -p "$STATE_DIR"
+FAIL_FILE="${STATE_DIR}/fail-streak"
+LEVEL_FILE="${STATE_DIR}/level-tried"
+LAST_REBOOT_FILE="${STATE_DIR}/last-reboot"
+LAST_RESET_FILE="${STATE_DIR}/last-reset"
+
+log() {
+  local ts msg
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  msg="[${ts}] $*"
+  if [[ -n "$LOG_FILE" ]]; then
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+  logger -t nespc-nic-watchdog "$*" 2>/dev/null || true
+}
+
+now_epoch() {
+  if [[ -n "$NOW_EPOCH_CMD" ]]; then
+    eval "$NOW_EPOCH_CMD"
+  else
+    date +%s
+  fi
+}
+
+uptime_sec() {
+  if [[ -n "$UPTIME_SEC_CMD" ]]; then
+    eval "$UPTIME_SEC_CMD"
+  else
+    awk '{print int($1)}' /proc/uptime
+  fi
+}
+
+read_int() {
+  local f="$1" def="${2:-0}"
+  if [[ -r "$f" ]]; then
+    local val
+    val="$(tr -dc '0-9' < "$f" || true)"
+    echo "${val:-$def}"
+  else
+    echo "$def"
+  fi
+}
+
+write_int() {
+  local f="$1" val="$2"
+  printf '%s\n' "$val" > "$f"
+}
+
+find_usb_sysfs_dir() {
+  local d vid pid
+  for d in /sys/bus/usb/devices/*; do
+    [[ -r "${d}/idVendor" && -r "${d}/idProduct" ]] || continue
+    vid="$(tr -d '[:space:]' < "${d}/idVendor")"
+    pid="$(tr -d '[:space:]' < "${d}/idProduct")"
+    if [[ "$vid" == "$USB_VID" && "$pid" == "$USB_PID" ]]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_iface() {
+  if [[ -n "$IFACE" ]]; then
+    echo "$IFACE"
+    return 0
+  fi
+  local usb_dir net_dir
+  usb_dir="$(find_usb_sysfs_dir || true)"
+  if [[ -n "$usb_dir" ]]; then
+    for net_dir in "${usb_dir}"/*:*/net/*; do
+      if [[ -d "$net_dir" ]]; then
+        basename "$net_dir"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+probe_targets() {
+  local iface="$1" target
+  if [[ -n "$PROBE_CMD" ]]; then
+    for target in $TARGETS; do
+      if "$PROBE_CMD" "$target" "$iface"; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  for target in $TARGETS; do
+    if [[ -n "$iface" && -d "/sys/class/net/${iface}" ]]; then
+      if ping -I "$iface" -c 2 -W 2 -q "$target" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      if ping -c 2 -W 2 -q "$target" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+do_level1_reset() {
+  if [[ -n "$LEVEL1_CMD" ]]; then
+    eval "$LEVEL1_CMD"
+    return $?
+  fi
+  local usb_dir
+  usb_dir="$(find_usb_sysfs_dir || true)"
+  if [[ -z "$usb_dir" || ! -w "${usb_dir}/authorized" ]]; then
+    log "LEVEL1: USB device ${USB_VID}:${USB_PID} sysfs authorized handle not found"
+    return 1
+  fi
+  log "LEVEL1: toggling USB sysfs authorized 0->1 on ${usb_dir}"
+  echo 0 > "${usb_dir}/authorized"
+  sleep 2
+  echo 1 > "${usb_dir}/authorized"
+  sleep 4
+  local iface
+  iface="$(find_iface || true)"
+  if [[ -n "$iface" && -x /usr/local/sbin/nespc-nic-tune ]]; then
+    /usr/local/sbin/nespc-nic-tune "$iface" || true
+  fi
+  return 0
+}
+
+do_level2_reset() {
+  if [[ -n "$LEVEL2_CMD" ]]; then
+    eval "$LEVEL2_CMD"
+    return $?
+  fi
+  local usb_dir busnum devnum devpath mod
+  usb_dir="$(find_usb_sysfs_dir || true)"
+  if [[ -n "$usb_dir" && -r "${usb_dir}/busnum" && -r "${usb_dir}/devnum" ]]; then
+    busnum="$(printf '%03d' "$(cat "${usb_dir}/busnum")")"
+    devnum="$(printf '%03d' "$(cat "${usb_dir}/devnum")")"
+    devpath="/dev/bus/usb/${busnum}/${devnum}"
+    if [[ -e "$devpath" ]]; then
+      log "LEVEL2: issuing USBDEVFS_RESET ioctl on ${devpath}"
+      python3 -c '
+import fcntl, os, sys
+USBDEVFS_RESET = 21780
+fd = os.open(sys.argv[1], os.O_WRONLY)
+try:
+    fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+finally:
+    os.close(fd)
+' "$devpath" || log "LEVEL2: USBDEVFS_RESET returned non-zero (continuing to module reload)"
+    fi
+  fi
+
+  for mod in ax_usb_nic ax88179_178a; do
+    if lsmod | awk '{print $1}' | grep -qx "$mod"; then
+      log "LEVEL2: reloading kernel module ${mod}"
+      modprobe -r "$mod" || true
+      sleep 2
+      modprobe "$mod" || true
+      sleep 4
+      break
+    fi
+  done
+
+  local iface
+  iface="$(find_iface || true)"
+  if [[ -n "$iface" && -x /usr/local/sbin/nespc-nic-tune ]]; then
+    /usr/local/sbin/nespc-nic-tune "$iface" || true
+  fi
+  return 0
+}
+
+main() {
+  local now up last_reset iface fail_streak level_tried last_reboot since_reboot
+
+  now="$(now_epoch)"
+  up="$(uptime_sec)"
+  last_reset="$(read_int "$LAST_RESET_FILE" 0)"
+
+  # Enforce post-reset settle window (TLA+ postResetSettled invariant)
+  if (( last_reset > 0 && now >= last_reset && (now - last_reset) < POST_RESET_SETTLE_SEC )); then
+    log "SETTLE: skipping probe ($((now - last_reset))s < ${POST_RESET_SETTLE_SEC}s post-reset settle)"
+    exit 0
+  fi
+
+  iface="$(find_iface || true)"
+
+  if probe_targets "$iface"; then
+    fail_streak="$(read_int "$FAIL_FILE" 0)"
+    level_tried="$(read_int "$LEVEL_FILE" 0)"
+    if (( fail_streak > 0 || level_tried > 0 )); then
+      log "RECOVERED: LAN probe succeeded on ${iface:-default} (previous streak=${fail_streak}, level=${level_tried})"
+    fi
+    write_int "$FAIL_FILE" 0
+    write_int "$LEVEL_FILE" 0
+    exit 0
+  fi
+
+  fail_streak=$(( $(read_int "$FAIL_FILE" 0) + 1 ))
+  level_tried="$(read_int "$LEVEL_FILE" 0)"
+  write_int "$FAIL_FILE" "$fail_streak"
+  log "PROBE_FAIL: streak=${fail_streak}/${FAIL_THRESHOLD} level_tried=${level_tried} iface=${iface:-missing} targets=[${TARGETS}]"
+
+  if (( fail_streak < FAIL_THRESHOLD )); then
+    exit 0
+  fi
+
+  if (( level_tried == 0 )); then
+    log "ESCALATE_L1: attempting USB sysfs authorized 0->1 reset"
+    do_level1_reset || true
+    write_int "$FAIL_FILE" 0
+    write_int "$LEVEL_FILE" 1
+    write_int "$LAST_RESET_FILE" "$now"
+    exit 0
+  fi
+
+  if (( level_tried == 1 )); then
+    log "ESCALATE_L2: Level 1 did not heal; attempting USBDEVFS_RESET + module reload"
+    do_level2_reset || true
+    write_int "$FAIL_FILE" 0
+    write_int "$LEVEL_FILE" 2
+    write_int "$LAST_RESET_FILE" "$now"
+    exit 0
+  fi
+
+  # Level 3: Cooldown-guarded graceful reboot (anti-boot-loop invariants)
+  if (( up < MIN_UPTIME_SEC )); then
+    log "LEVEL3_DEFERRED: uptime=${up}s < MIN_UPTIME_SEC=${MIN_UPTIME_SEC}s (protecting early boot)"
+    exit 0
+  fi
+
+  last_reboot="$(read_int "$LAST_REBOOT_FILE" 0)"
+  since_reboot=$(( now - last_reboot ))
+  if (( last_reboot > 0 && since_reboot < REBOOT_COOLDOWN_SEC )); then
+    log "LEVEL3_DEFERRED: since_last_reboot=${since_reboot}s < REBOOT_COOLDOWN_SEC=${REBOOT_COOLDOWN_SEC}s (anti-boot-loop)"
+    exit 0
+  fi
+
+  log "ESCALATE_L3_REBOOT: Levels 1 & 2 failed (likely silicon lockup); uptime=${up}s, since_last_reboot=${since_reboot}s -> rebooting"
+  write_int "$LAST_REBOOT_FILE" "$now"
+  write_int "$FAIL_FILE" 0
+  write_int "$LEVEL_FILE" 0
+  sync
+  eval "$REBOOT_CMD"
+}
+
+main "$@"

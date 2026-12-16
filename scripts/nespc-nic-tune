@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Hardened tuning for ASIX AX88179 / AX88178A USB Ethernet dongles (0b95:1790, 0b95:178a).
+# Safe to run from udev or manually: nespc-nic-tune <iface>
+
+IFACE="${1:-}"
+if [[ -z "$IFACE" ]]; then
+  echo "Usage: $0 <net-interface>" >&2
+  exit 1
+fi
+
+SYS_NET="/sys/class/net/${IFACE}"
+if [[ ! -d "$SYS_NET" ]]; then
+  exit 0
+fi
+
+ETHTOOL=""
+for candidate in /usr/sbin/ethtool /sbin/ethtool /usr/bin/ethtool; do
+  if [[ -x "$candidate" ]]; then
+    ETHTOOL="$candidate"
+    break
+  fi
+done
+if [[ -z "$ETHTOOL" ]]; then
+  ETHTOOL="$(command -v ethtool || true)"
+fi
+
+log() {
+  logger -t nespc-nic-tune "$*" 2>/dev/null || true
+}
+
+# 1. Disable USB runtime power management on the dongle AND its parent USB hub chain
+USB_DEV="$(readlink -f "${SYS_NET}/device/.." 2>/dev/null || true)"
+cur="$USB_DEV"
+for _ in 1 2 3; do
+  [[ -n "$cur" && -d "$cur" ]] || break
+  if [[ -w "${cur}/power/control" ]]; then
+    echo "on" > "${cur}/power/control" 2>/dev/null || true
+  fi
+  if [[ -w "${cur}/power/autosuspend_delay_ms" ]]; then
+    echo "-1" > "${cur}/power/autosuspend_delay_ms" 2>/dev/null || true
+  fi
+  cur="$(dirname "$cur")"
+done
+
+# 2. Disable problematic hardware offloads, EEE, and Ethernet PAUSE flow control
+if [[ -n "$ETHTOOL" ]]; then
+  "$ETHTOOL" -K "$IFACE" rx off tx off sg off tso off gso off 2>/dev/null || true
+  "$ETHTOOL" --set-eee "$IFACE" eee off 2>/dev/null || true
+  # Disables IEEE 802.3x PAUSE flow control (supported by patched ax_usb_nic;
+  # silently ignored on mainline ax88179_178a which lacks set_pauseparam).
+  "$ETHTOOL" -A "$IFACE" autoneg off rx off tx off 2>/dev/null || true
+fi
+
+log "Tuned ${IFACE} (usb=${USB_DEV:-unknown}, ethtool=${ETHTOOL:-missing})"

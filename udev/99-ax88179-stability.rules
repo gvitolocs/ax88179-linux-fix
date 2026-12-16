@@ -1,0 +1,6 @@
+# Disable USB autosuspend and apply hardened ethtool settings on ASIX AX88179 / AX88178A dongles
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0b95", ATTR{idProduct}=="1790", TEST=="power/control", ATTR{power/control}="on", ATTR{power/autosuspend_delay_ms}="-1"
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="0b95", ATTR{idProduct}=="178a", TEST=="power/control", ATTR{power/control}="on", ATTR{power/autosuspend_delay_ms}="-1"
+
+ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="0b95", ATTRS{idProduct}=="1790", RUN+="/usr/local/sbin/nespc-nic-tune %k"
+ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="0b95", ATTRS{idProduct}=="178a", RUN+="/usr/local/sbin/nespc-nic-tune %k"

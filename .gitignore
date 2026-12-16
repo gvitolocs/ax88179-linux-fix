@@ -1,0 +1,4 @@
+spec/states/
+spec/*_TTrace_*.tla
+spec/*_TTrace_*.bin
+*.log

@@ -1,0 +1,70 @@
+name: TLA+ Verification, Patch Check & Shell Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java for TLC
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download TLA+ tla2tools.jar
+        run: |
+          curl -fsSL -o /tmp/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+
+      - name: Run TLC formal verification across all 6 configs
+        working-directory: spec
+        run: |
+          run_expect() {
+            local mod="$1" cfg="$2" expected_rc="$3"
+            echo "=== Running TLC: ${mod} (${cfg}), expecting exit ${expected_rc} ==="
+            set +e
+            java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+              -workers auto -cleanup -config "$cfg" "$mod"
+            local rc=$?
+            set -e
+            echo "Exit code: ${rc} (expected: ${expected_rc})"
+            if [[ "$rc" -ne "$expected_rc" ]]; then
+              echo "FAIL: unexpected TLC exit code for ${cfg}" >&2
+              exit 1
+            fi
+          }
+
+          # Vulnerable / incomplete configs MUST produce temporal counterexample (exit 13)
+          run_expect AX88179Driver.tla AX88179Mainline.cfg 13
+          run_expect AX88179Driver.tla AX88179AsixV410Buggy.cfg 13
+          run_expect AX88179Driver.tla AX88179AsixPatchedNoWatchdog.cfg 13
+
+          # Verified full-fix and watchdog configs MUST pass cleanly (exit 0)
+          run_expect AX88179Driver.tla AX88179FullFix.cfg 0
+          run_expect NicWatchdog.tla NicWatchdog.cfg 0
+          run_expect NicWatchdog.tla NicWatchdogTotalOutage.cfg 0
+
+      - name: ShellCheck all scripts
+        run: |
+          shellcheck scripts/nespc-nic-tune \
+                     scripts/nespc-nic-watchdog \
+                     scripts/install.sh \
+                     scripts/install-asix-dkms.sh \
+                     scripts/verify.sh \
+                     tests/watchdog.test.sh
+
+      - name: Run watchdog unit tests
+        run: bash tests/watchdog.test.sh
+
+      - name: Verify patch applies cleanly to upstream ASIX v4.1.0
+        run: |
+          git clone --depth 1 https://github.com/ASIXElectronics/asix-usb-nic-linux-driver.git /tmp/asix-upstream
+          git -C /tmp/asix-upstream apply --check "${GITHUB_WORKSPACE}/patches/0001-asix-v4.1.0-fix-tx-timeout-napi-pause.patch"

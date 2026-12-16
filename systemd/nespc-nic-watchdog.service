@@ -1,0 +1,9 @@
+[Unit]
+Description=ASIX AX88179 Escalating Self-Healing NIC Watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nespc-nic-watchdog
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,95 @@
+diff --git a/ax88179_178a.c b/ax88179_178a.c
+index d77af22..db9c276 100644
+--- a/ax88179_178a.c
++++ b/ax88179_178a.c
+@@ -101,6 +101,8 @@ const struct ethtool_ops ax88179_ethtool_ops = {
+ 	.get_strings		= ax88179_get_strings,
+ 	.get_sset_count 	= ax88179_get_sset_count,
+ 	.get_ethtool_stats 	= ax88179_get_ethtool_stats,
++	.get_pauseparam		= ax_get_pauseparam,
++	.set_pauseparam		= ax_set_pauseparam,
+ 	.get_regs_len		= ax_get_regs_len,
+ 	.get_regs			= ax_get_regs,
+ };
+@@ -971,7 +973,7 @@ static int ax88179_link_reset(struct ax_device *axdev)
+ 	u16 mode, reg16, delay;
+ 	u32 reg32;
+ 
+-	mode = AX_MEDIUM_TXFLOW_CTRLEN | AX_MEDIUM_RXFLOW_CTRLEN;
++	mode = ax_disable_flow_ctrl ? 0 : (AX_MEDIUM_TXFLOW_CTRLEN | AX_MEDIUM_RXFLOW_CTRLEN);
+ 
+ 	ax_read_cmd_nopm(axdev, AX_ACCESS_MAC, PHYSICAL_LINK_STATUS,
+ 			 1, 1, &link_sts, 0);
+diff --git a/ax_main.c b/ax_main.c
+index 6dcb93a..c111384 100644
+--- a/ax_main.c
++++ b/ax_main.c
+@@ -47,6 +47,10 @@ static int bifg = -1;
+ module_param(bifg, int, 0);
+ MODULE_PARM_DESC(bifg, "RX Bulk Inter Frame Gap");
+ 
++bool ax_disable_flow_ctrl;
++module_param_named(disable_flow_ctrl, ax_disable_flow_ctrl, bool, 0644);
++MODULE_PARM_DESC(disable_flow_ctrl, "Disable MAC TX/RX PAUSE flow control on AX88179 (workaround for silent TX wedge)");
++
+ static int
+ ax_submit_rx(struct ax_device *netdev, struct rx_desc *desc, gfp_t mem_flags);
+ static void ax_set_carrier(struct ax_device *axdev);
+@@ -1302,10 +1306,10 @@ static void ax_tx_bottom(struct ax_device *axdev, int index,
+ 				break;
+ 		}
+ #endif
+-	} while ((ret == 0 && 
+-		!test_bit(AX_UNPLUG, &axdev->flags) &&
+-	    test_bit(AX_ENABLE, &axdev->flags)) || 
+-	    netif_carrier_ok(axdev->netdev));
++	} while (ret == 0 &&
++		 !test_bit(AX_UNPLUG, &axdev->flags) &&
++		 test_bit(AX_ENABLE, &axdev->flags) &&
++		 netif_carrier_ok(axdev->netdev));
+ }
+ #ifdef ENABLE_TX_TASKLET
+ /*ax_bottom_half only for tasklet single queue*/
+@@ -1497,8 +1501,10 @@ static int ax_tx_poll_qx(struct ax_device *axdev, struct napi_struct *tx_napi,
+ 
+ 	if (test_bit(AX_UNPLUG, &axdev->flags) ||
+ 	    !test_bit(AX_ENABLE, &axdev->flags) ||
+-	    !netif_carrier_ok(axdev->netdev))
+-		return -1;
++	    !netif_carrier_ok(axdev->netdev)) {
++		napi_complete_done(tx_napi, 0);
++		return 0;
++	}
+ 
+ 	clear_bit(AX_SCHEDULE_NAPI_TX, &axdev->flags);
+ 
+@@ -1553,12 +1559,11 @@ static void ax_tx_timeout(struct net_device *netdev)
+ 
+ 	netif_warn(axdev, tx_err, netdev, "Tx timeout\n");
+ 	
+-	/*TODO: EINPROGRESS currently only handles multi-queue case.
+-			Other protection mechanisms are needed.*/
+-	if (axdev->tx_list[txqueue]->urb->status != -EINPROGRESS)
+-		usb_queue_reset_device(axdev->intf);
+-	else
+-		netif_wake_subqueue(axdev->netdev, txqueue);
++	/* Always queue a USB device reset on TX timeout; a bulk-out URB
++	 * stuck in -EINPROGRESS is a wedged endpoint and waking the subqueue
++	 * without resetting causes an infinite TX timeout livelock.
++	 */
++	usb_queue_reset_device(axdev->intf);
+ }
+ 
+ static u16 ax_select_queue(struct net_device *netdev, struct sk_buff *skb,
+diff --git a/ax_main.h b/ax_main.h
+index c24ece7..de3d3ef 100644
+--- a/ax_main.h
++++ b/ax_main.h
+@@ -758,6 +758,7 @@ int ax_set_s5_wol(struct ax_device *axdev, u8 enable);
+ 
+ void ax_get_pauseparam
+ (struct net_device *netdev, struct ethtool_pauseparam *pause);
++extern bool ax_disable_flow_ctrl;
+ int ax_set_pauseparam
+ (struct net_device *netdev, struct ethtool_pauseparam *pause);
+ void ax_check_rx_biq_size
