@@ -21,7 +21,7 @@ index d77af22..db9c276 100644
  	ax_read_cmd_nopm(axdev, AX_ACCESS_MAC, PHYSICAL_LINK_STATUS,
  			 1, 1, &link_sts, 0);
 diff --git a/ax_main.c b/ax_main.c
-index 6dcb93a..c111384 100644
+index 6dcb93a..feab8b7 100644
 --- a/ax_main.c
 +++ b/ax_main.c
 @@ -47,6 +47,10 @@ static int bifg = -1;
@@ -62,6 +62,15 @@ index 6dcb93a..c111384 100644
 +	}
  
  	clear_bit(AX_SCHEDULE_NAPI_TX, &axdev->flags);
+ 
+@@ -1516,7 +1522,7 @@ static int ax_tx_poll_qx(struct ax_device *axdev, struct napi_struct *tx_napi,
+ 			!list_empty(&axdev->tx_free[queue_index]))
+ 			napi_schedule(tx_napi);
+ 	}
+-	return work_done;
++	return min(work_done, budget);
+ }
+ #endif
  
 @@ -1553,12 +1559,11 @@ static void ax_tx_timeout(struct net_device *netdev)
  

@@ -75,6 +75,9 @@ Auditing `ASIXElectronics/asix-usb-nic-linux-driver` revealed four bugs that we 
 4. **Missing pause control on AX88179 (`ax88179_178a.c:86,974`)**:
    Wired existing `ax_get_pauseparam` / `ax_set_pauseparam` into `ax88179_ethtool_ops` and added module parameter `disable_flow_ctrl=1` (configured via `modprobe/ax88179-stability.conf`) so `ax88179_link_reset()` does not re-enable TX/RX PAUSE flow control.
 
+5. **NAPI budget overrun in `ax_tx_poll_qx()` (`ax_main.c:1519`, caught live on Linux `6.12.121`)**:
+   Because `ax_tx_bottom()` increments `*work_done += desc->skb_num` per aggregated TX descriptor before checking `*work_done >= budget`, `ax_tx_poll_qx()` can return values exceeding `budget` (observed live: `NAPI poll function ax_tx_poll_q0 returned 84, exceeding its budget of 64`). Fixed by clamping to `return min(work_done, budget);`.
+
 ## 5. Honest Assessment: Does USB Reset Always Heal?
 
 - **Driver wedge / MAC TX FIFO wedge (`DriverWedge`)**: **Yes** — USB sysfs `authorized 0 -> 1` re-enumerates the device, runs `ax88179_reset` + `ax88179_link_reset` (draining `0x81/0x8c`), and recovers cleanly in ~6 seconds.

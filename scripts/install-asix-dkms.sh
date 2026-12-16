@@ -11,7 +11,7 @@ set -euo pipefail
 ASIX_REPO="https://github.com/ASIXElectronics/asix-usb-nic-linux-driver.git"
 ASIX_COMMIT="42feb12"
 PKG_NAME="ax-usb-nic"
-PKG_VERSION="4.1.0-fix1"
+PKG_VERSION="4.1.0-fix2"
 SRC_DIR="/usr/src/${PKG_NAME}-${PKG_VERSION}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
