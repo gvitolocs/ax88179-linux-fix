@@ -115,3 +115,8 @@ Set `ALERT_CMD` (plus `BOOT_WAIT_SEC` and `NO_DRIVER_RETRY_SEC`) in
 `/etc/default/nespc-nic-watchdog` for one report line per event. An adapter that
 offers a CDC-NCM configuration (e.g. the AX886A) falls back to the in-kernel
 `cdc_ncm` driver when the vendor module is absent.
+
+Each boot image (initramfs) keeps its own copy of the vendor-mode rule and the
+blacklist, so both installers rebuild it after changing those files. `scripts/verify.sh`
+reports any boot image that still forces vendor mode for a kernel that has no
+`ax_usb_nic` module.
