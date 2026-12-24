@@ -46,3 +46,41 @@ done
 echo
 echo "=== Watchdog Timer Status ==="
 systemctl status nespc-nic-watchdog.timer --no-pager 2>/dev/null || echo "nespc-nic-watchdog.timer not installed"
+
+echo
+echo "=== Driver currently bound to the 0b95:1790 adapter ==="
+bound="none (device not on the bus)"
+for d in /sys/bus/usb/devices/*; do
+  [[ -r "${d}/idVendor" && -r "${d}/idProduct" ]] || continue
+  vid="$(tr -d '[:space:]' < "${d}/idVendor")"
+  pid="$(tr -d '[:space:]' < "${d}/idProduct")"
+  if [[ "$vid" == "0b95" && "$pid" == "1790" ]]; then
+    bound="none (no driver bound)"
+    for net_dir in "${d}"/*:*/net/*; do
+      [[ -d "$net_dir" ]] || continue
+      drv="$(readlink -f "${net_dir%/*/*}/driver" 2>/dev/null || true)"
+      if [[ -n "$drv" ]]; then bound="$(basename "$drv")"; else bound="unknown (driver link unreadable)"; fi
+      break
+    done
+    break
+  fi
+done
+echo "driver=${bound}"
+
+echo
+echo "=== Per-kernel ax_usb_nic module check ==="
+missing=()
+for kdir in /lib/modules/*/; do
+  kver="$(basename "$kdir")"
+  if find "$kdir" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q .; then
+    echo "OK ${kver}"
+  else
+    echo "MISSING ${kver}"
+    missing+=("$kver")
+  fi
+done
+if (( ${#missing[@]} > 0 )); then
+  echo "ERROR: ax_usb_nic is MISSING for installed kernel(s): ${missing[*]}" >&2
+  echo "With the in-kernel ax88179_178a driver blacklisted and vendor mode forced, these kernels boot with NO network at all." >&2
+  exit 1
+fi

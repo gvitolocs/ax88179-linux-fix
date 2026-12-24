@@ -39,6 +39,18 @@ for cmd in git dkms make gcc; do
   fi
 done
 
+# Install the arch headers meta package so headers follow every kernel upgrade.
+# Without it, DKMS only builds for the single kernel installed at build time: on
+# nespc an unattended 6.12.121 -> 6.12.122 upgrade left the new kernel with no
+# ax_usb_nic module, and because the in-kernel driver is blacklisted and vendor
+# mode is forced, that kernel booted with no network at all. Keep the existing
+# per-kernel check below as well.
+if command -v apt-get >/dev/null 2>&1; then
+  echo "==> Ensuring kernel headers meta package is installed..."
+  apt-get install -y "linux-headers-$(dpkg --print-architecture)" \
+    || echo "WARNING: could not install the linux-headers meta package; future kernels may not auto-build ax_usb_nic" >&2
+fi
+
 if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
   echo "ERROR: kernel headers missing at /lib/modules/$(uname -r)/build" >&2
   echo "Install with: apt-get install -y linux-headers-$(uname -r)" >&2
@@ -77,6 +89,40 @@ echo "==> Building and installing ax_usb_nic via DKMS..."
 dkms add -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms build -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms install -m "$PKG_NAME" -v "$PKG_VERSION"
+
+echo "==> Running dkms autoinstall for every kernel that has headers..."
+for kdir in /lib/modules/*/; do
+  [[ -d "${kdir}/build" ]] || continue
+  kver="$(basename "$kdir")"
+  echo "    - autoinstall for ${kver}"
+  dkms autoinstall -m "$PKG_NAME" -v "$PKG_VERSION" -k "$kver" >/dev/null 2>&1 \
+    || dkms autoinstall -m "$PKG_NAME" -v "$PKG_VERSION" >/dev/null 2>&1 \
+    || echo "WARNING: dkms autoinstall failed for ${kver}" >&2
+done
+
+echo "==> Verifying ax_usb_nic is built for every installed kernel:"
+missing=()
+for kdir in /lib/modules/*/; do
+  kver="$(basename "$kdir")"
+  if find "$kdir" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q .; then
+    echo "OK ${kver}"
+  else
+    echo "MISSING ${kver}"
+    missing+=("$kver")
+  fi
+done
+
+# Refuse to force vendor mode / blacklist the in-kernel driver while any installed
+# kernel lacks ax_usb_nic: on such a kernel no driver would bind and the host would
+# boot with no network at all (this is exactly what bricked nespc after the upgrade).
+if (( ${#missing[@]} > 0 )); then
+  echo "ERROR: ax_usb_nic is MISSING for installed kernel(s): ${missing[*]}" >&2
+  echo "Not installing the blacklist or the vendor-mode udev rule (removing any" >&2
+  echo "left from a previous run); the in-kernel ax88179_178a stays usable." >&2
+  rm -f /etc/modprobe.d/ax_usb_nic_blacklist.conf /etc/udev/rules.d/50-ax_usb_nic.rules
+  depmod -a
+  exit 1
+fi
 
 echo "==> Installing clean LF ASIX blacklist, udev proprietary mode rule, and stability modprobe options..."
 # Upstream ASIX v4.1.0 ships CRLF (\r\n) in ax_usb_nic_blacklist.conf and 50-ax_usb_nic.rules,
