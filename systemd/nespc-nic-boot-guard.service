@@ -2,12 +2,13 @@
 Description=ASIX AX88179 early-boot NIC driver guard
 After=systemd-udev-settle.service local-fs.target
 Before=network-pre.target NetworkManager.service docker.service
-Wants=network-pre.target
+Wants=systemd-udev-settle.service network-pre.target
+ConditionPathExists=/usr/local/sbin/nespc-nic-watchdog
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/nespc-nic-watchdog --boot
-TimeoutStartSec=60
+TimeoutStartSec=180
 RemainAfterExit=yes
 StandardOutput=journal
 StandardError=journal
