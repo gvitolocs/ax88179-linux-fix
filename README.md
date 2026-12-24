@@ -61,8 +61,10 @@ sudo apt-get update && sudo apt-get install -y build-essential dkms git ethtool 
 git clone https://github.com/gvitolocs/ax88179-linux-fix.git
 cd ax88179-linux-fix
 sudo ./scripts/install.sh --with-dkms
-sudo update-initramfs -u
 ```
+
+`install.sh` rebuilds the boot images itself; if that rebuild fails it finishes the install
+but exits non-zero and prints the exact `update-initramfs` command to run by hand.
 
 ### Option B: Watchdog + Hardened Tuning Only (Keep Current Kernel Driver)
 
