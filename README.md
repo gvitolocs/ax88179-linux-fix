@@ -111,12 +111,18 @@ Three protections cover this:
 - The periodic watchdog logs `LEVEL3_SKIPPED_NO_DRIVER` and skips the reboot when
   the device is present but no interface is bound, retrying Level 1 on a throttle.
 
-Set `ALERT_CMD` (plus `BOOT_WAIT_SEC` and `NO_DRIVER_RETRY_SEC`) in
-`/etc/default/nespc-nic-watchdog` for one report line per event. An adapter that
-offers a CDC-NCM configuration (e.g. the AX886A) falls back to the in-kernel
-`cdc_ncm` driver when the vendor module is absent.
+Set `ALERT_CMD` in `/etc/default/nespc-nic-watchdog` to receive one report line per
+event. It is a **single executable path called with one argument** (the event line) —
+no options are parsed, so wrap it in your own script if you need any. Tune the other
+guardrails there too: `BOOT_WAIT_SEC` / `BOOT_SETTLE_SEC` (how long `--boot` waits for
+the device and then for an interface after its Level 1 reset), and `NO_DRIVER_RETRY_SEC`
+/ `NO_DRIVER_MAX_REBOOTS` (the periodic path tries up to `NO_DRIVER_MAX_REBOOTS` reboots
+to heal a dropped netdev, then only logs `LEVEL3_SKIPPED_NO_DRIVER` and retries Level 1
+every `NO_DRIVER_RETRY_SEC`). An adapter that offers a CDC-NCM configuration (e.g. the
+AX886A) falls back to the in-kernel `cdc_ncm` driver when the vendor module is absent.
 
 Each boot image (initramfs) keeps its own copy of the vendor-mode rule and the
-blacklist, so both installers rebuild it after changing those files. `scripts/verify.sh`
-reports any boot image that still forces vendor mode for a kernel that has no
-`ax_usb_nic` module.
+blacklist, so both installers rebuild it after changing those files; `install.sh` still
+completes if the rebuild fails but ends non-zero with the exact command to run by hand.
+`scripts/verify.sh` reports any boot image that still forces vendor mode (or the
+blacklist) for a kernel that has no `ax_usb_nic` module.

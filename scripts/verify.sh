@@ -3,6 +3,12 @@ set -euo pipefail
 
 # Diagnostic & verification script for ASIX AX88179 (0b95:1790) hosts.
 
+# This script uses associative arrays; refuse to half-run on bash 3.x (macOS /bin/bash).
+if (( ${BASH_VERSINFO[0]:-0} < 4 )); then
+  echo "verify.sh: needs bash 4 or newer (found ${BASH_VERSION:-unknown})" >&2
+  exit 2
+fi
+
 echo "=== Kernel & USB Enumeration ==="
 uname -a
 lsusb -d 0b95:1790 || lsusb -d 0b95: || echo "No ASIX USB NIC detected"
@@ -66,16 +72,25 @@ for d in /sys/bus/usb/devices/*; do
   fi
 done
 echo "driver=${bound}"
+# A real driver name (not the "none …"/"unknown …" sentinels) means the adapter is
+# driven now, on the running kernel, even without ax_usb_nic.
+case "$bound" in
+  none*|unknown*) BOUND_DRIVER="" ;;
+  *) BOUND_DRIVER="$bound" ;;
+esac
+RUNNING_KERNEL="$(uname -r)"
 
-# --- shared state: is vendor mode forced, per kernel ---
-# A missing vendor module is only a problem when something forces vendor mode (the
-# in-kernel ax88179_178a is off and the device is pushed into vendor mode). Vendor
-# mode is forced if the rule is in /etc, or baked into that kernel's boot image.
-# Errors are collected from every section and reported once at the end so one
-# failure does not hide the next section.
+# --- shared state: is vendor mode forced, per kernel? ---
+# Vendor mode can be forced two ways: the udev rule (50-ax_usb_nic.rules) pushes the
+# device into vendor/proprietary mode, and the modprobe blacklist (ax_usb_nic_blacklist.conf)
+# switches off the in-kernel ax88179_178a. Either can live in /etc or be baked into a
+# kernel's boot image, so a kernel can be left with no usable driver by either file.
+# Errors are collected from every section and reported once at the end.
 ERRORS=()
 ETC_VENDOR=0
 [[ -e /etc/udev/rules.d/50-ax_usb_nic.rules ]] && ETC_VENDOR=1
+ETC_BLACKLIST=0
+[[ -e /etc/modprobe.d/ax_usb_nic_blacklist.conf ]] && ETC_BLACKLIST=1
 HAVE_LSINITRAMFS=0
 command -v lsinitramfs >/dev/null 2>&1 && HAVE_LSINITRAMFS=1
 declare -A IMG_RULE IMG_BLACKLIST
@@ -89,20 +104,37 @@ if (( HAVE_LSINITRAMFS )); then
   done
 fi
 
+has_module_for() {
+  [[ -n "$(find "/lib/modules/$1" -name 'ax_usb_nic.ko*' -print -quit 2>/dev/null)" ]]
+}
+
 echo
-echo "=== Per-kernel ax_usb_nic module check ==="
-for kdir in /lib/modules/*/; do
-  kver="$(basename "$kdir")"
-  if find "$kdir" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q .; then
+echo "=== Per-kernel ax_usb_nic module check (bootable kernels) ==="
+for vmlinuz in /boot/vmlinuz-*; do
+  [[ -e "$vmlinuz" ]] || continue
+  kver="${vmlinuz##*/vmlinuz-}"
+  if has_module_for "$kver"; then
     echo "OK ${kver}"
     continue
   fi
   echo "MISSING ${kver}"
-  forced=()
-  (( ETC_VENDOR )) && forced+=("/etc/udev/rules.d/50-ax_usb_nic.rules")
-  [[ "${IMG_RULE[$kver]:-0}" == 1 ]] && forced+=("the boot image for ${kver}")
-  if (( ${#forced[@]} > 0 )); then
-    ERRORS+=("ax_usb_nic module MISSING for ${kver} but vendor mode is forced (${forced[*]}); this kernel boots with NO network")
+  rule_forced=0; bl_forced=0
+  (( ETC_VENDOR )) && rule_forced=1
+  [[ "${IMG_RULE[$kver]:-0}" == 1 ]] && rule_forced=1
+  (( ETC_BLACKLIST )) && bl_forced=1
+  [[ "${IMG_BLACKLIST[$kver]:-0}" == 1 ]] && bl_forced=1
+  if (( rule_forced )); then
+    ERRORS+=("ax_usb_nic module MISSING for ${kver} but vendor mode is forced by 50-ax_usb_nic.rules (/etc=$([[ $ETC_VENDOR == 1 ]] && echo yes || echo no), image=${IMG_RULE[$kver]:-unknown}); this kernel boots with NO network")
+  elif (( bl_forced )); then
+    # Blacklist alone turns off ax88179_178a. That boots cleanly only while some
+    # driver is actually bound, so the running kernel is exempt when the adapter is
+    # driven now; any other kernel (or a running kernel with nothing bound) is an
+    # error because the adapter may end up with no driver.
+    if [[ "$kver" == "$RUNNING_KERNEL" && -n "$BOUND_DRIVER" ]]; then
+      echo "INFO ${kver}: ax88179_178a is switched off and there is no ax_usb_nic module, but ${BOUND_DRIVER} is bound (in-kernel)"
+    else
+      ERRORS+=("ax_usb_nic module MISSING for ${kver} but ax88179_178a is blacklisted (/etc=$([[ $ETC_BLACKLIST == 1 ]] && echo yes || echo no), image=${IMG_BLACKLIST[$kver]:-unknown}); the adapter may end up with NO driver on this kernel")
+    fi
   else
     echo "INFO ${kver}: no ax_usb_nic module; vendor mode is not forced, an in-kernel driver is used"
   fi
@@ -118,16 +150,21 @@ else
     [[ -e "$img" ]] || continue
     kver="$(basename "$img")"; kver="${kver#initrd.img-}"
     rule="${IMG_RULE[$kver]:-0}"; bl="${IMG_BLACKLIST[$kver]:-0}"
-    has_mod=1
-    find "/lib/modules/${kver}" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q . || has_mod=0
+    has_mod=0; has_module_for "$kver" && has_mod=1
     echo "kernel ${kver}: 50-ax_usb_nic.rules=$(yesno "$rule") ax_usb_nic_blacklist.conf=$(yesno "$bl")"
-    # image forces vendor mode at early boot but the module is absent for it
+    # image forces vendor mode or the blacklist at early boot but the module is absent
     if [[ "$rule" == 1 && "$has_mod" == 0 ]]; then
       ERRORS+=("boot image for ${kver} forces vendor mode but ${kver} has no ax_usb_nic module; fix: sudo update-initramfs -u -k ${kver}")
     fi
-    # image and /etc disagree about the vendor-mode rule
+    if [[ "$bl" == 1 && "$has_mod" == 0 ]]; then
+      ERRORS+=("boot image for ${kver} blacklists ax88179_178a but ${kver} has no ax_usb_nic module; the adapter may boot with NO driver; fix: sudo update-initramfs -u -k ${kver}")
+    fi
+    # image and /etc disagree about the vendor-mode rule or the blacklist
     if [[ "$rule" != "$ETC_VENDOR" ]]; then
       ERRORS+=("boot image for ${kver} and /etc disagree on the vendor-mode rule (image=$(yesno "$rule"), /etc=$(yesno "$ETC_VENDOR")); fix: sudo update-initramfs -u -k ${kver}")
+    fi
+    if [[ "$bl" != "$ETC_BLACKLIST" ]]; then
+      ERRORS+=("boot image for ${kver} and /etc disagree on the modprobe blacklist (image=$(yesno "$bl"), /etc=$(yesno "$ETC_BLACKLIST")); fix: sudo update-initramfs -u -k ${kver}")
     fi
   done
 fi
