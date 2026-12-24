@@ -38,6 +38,17 @@ rebuild_boot_images() {
   return 0
 }
 
+# Build/verify only for kernels that can actually boot, i.e. one per existing
+# /boot/vmlinuz-<version>. An orphan /lib/modules tree that nothing boots must not
+# gate the vendor-mode switch on a module nobody will ever load.
+bootable_kernels() {
+  local v
+  for v in /boot/vmlinuz-*; do
+    [[ -e "$v" ]] || continue
+    printf '%s\n' "${v##*/vmlinuz-}"
+  done
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
   echo "ERROR: run as root (sudo $0)" >&2
   exit 1
@@ -61,16 +72,27 @@ for cmd in git dkms make gcc; do
   fi
 done
 
-# Install the arch headers meta package so headers follow every kernel upgrade.
-# Without it, DKMS only builds for the single kernel installed at build time: on
-# nespc an unattended 6.12.121 -> 6.12.122 upgrade left the new kernel with no
-# ax_usb_nic module, and because the in-kernel driver is blacklisted and vendor
-# mode is forced, that kernel booted with no network at all. Keep the existing
-# per-kernel check below as well.
+# Install the distro's kernel headers meta package so headers follow every kernel
+# upgrade. Without it, DKMS only builds for the single kernel installed at build
+# time: on nespc an unattended 6.12.121 -> 6.12.122 upgrade left the new kernel with
+# no ax_usb_nic module, and because the in-kernel driver is blacklisted and vendor
+# mode is forced, that kernel booted with no network at all. Keep the per-kernel
+# check below as well.
 if command -v apt-get >/dev/null 2>&1; then
-  echo "==> Ensuring kernel headers meta package is installed..."
-  apt-get install -y "linux-headers-$(dpkg --print-architecture)" \
-    || echo "WARNING: could not install the linux-headers meta package; future kernels may not auto-build ax_usb_nic" >&2
+  distro_id="$(set +e; . /etc/os-release 2>/dev/null; printf '%s' "${ID:-}")"
+  case "$distro_id" in
+    debian) headers_meta="linux-headers-$(dpkg --print-architecture)" ;;
+    ubuntu) headers_meta="linux-headers-generic" ;;
+    *)      headers_meta="" ;;
+  esac
+  if [[ -n "$headers_meta" ]]; then
+    echo "==> Ensuring kernel headers meta package (${headers_meta}) is installed..."
+    apt-get install -y "$headers_meta" \
+      || echo "WARNING: could not install ${headers_meta}; future kernels may not auto-build ax_usb_nic" >&2
+  else
+    echo "NOTE: no known headers meta package for distribution '${distro_id:-unknown}';" \
+         "install one so future kernels auto-build ax_usb_nic" >&2
+  fi
 fi
 
 if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
@@ -112,33 +134,32 @@ dkms add -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms build -m "$PKG_NAME" -v "$PKG_VERSION"
 dkms install -m "$PKG_NAME" -v "$PKG_VERSION"
 
-echo "==> Running dkms autoinstall for every kernel that has headers..."
-for kdir in /lib/modules/*/; do
-  [[ -d "${kdir}/build" ]] || continue
-  kver="$(basename "$kdir")"
+echo "==> Running dkms autoinstall for every bootable kernel that has headers..."
+while IFS= read -r kver; do
+  [[ -n "$kver" && -d "/lib/modules/${kver}/build" ]] || continue
   echo "    - autoinstall for ${kver}"
   dkms autoinstall -m "$PKG_NAME" -v "$PKG_VERSION" -k "$kver" >/dev/null 2>&1 \
     || dkms autoinstall -m "$PKG_NAME" -v "$PKG_VERSION" >/dev/null 2>&1 \
     || echo "WARNING: dkms autoinstall failed for ${kver}" >&2
-done
+done < <(bootable_kernels)
 
-echo "==> Verifying ax_usb_nic is built for every installed kernel:"
+echo "==> Verifying ax_usb_nic is built for every bootable kernel:"
 missing=()
-for kdir in /lib/modules/*/; do
-  kver="$(basename "$kdir")"
-  if find "$kdir" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q .; then
+while IFS= read -r kver; do
+  [[ -n "$kver" ]] || continue
+  if [[ -n "$(find "/lib/modules/${kver}" -name 'ax_usb_nic.ko*' -print -quit 2>/dev/null)" ]]; then
     echo "OK ${kver}"
   else
     echo "MISSING ${kver}"
     missing+=("$kver")
   fi
-done
+done < <(bootable_kernels)
 
-# Refuse to force vendor mode / blacklist the in-kernel driver while any installed
+# Refuse to force vendor mode / blacklist the in-kernel driver while any bootable
 # kernel lacks ax_usb_nic: on such a kernel no driver would bind and the host would
 # boot with no network at all (this is exactly what bricked nespc after the upgrade).
 if (( ${#missing[@]} > 0 )); then
-  echo "ERROR: ax_usb_nic is MISSING for installed kernel(s): ${missing[*]}" >&2
+  echo "ERROR: ax_usb_nic is MISSING for bootable kernel(s): ${missing[*]}" >&2
   echo "Not installing the blacklist or the vendor-mode udev rule (removing any" >&2
   echo "left from a previous run); the in-kernel ax88179_178a stays usable." >&2
   rm -f /etc/modprobe.d/ax_usb_nic_blacklist.conf /etc/udev/rules.d/50-ax_usb_nic.rules
