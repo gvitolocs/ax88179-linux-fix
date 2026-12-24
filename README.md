@@ -92,3 +92,26 @@ Inspect live driver, `bcdDevice`, USB speed, offloads, pause state, and watchdog
 ```bash
 sudo ./scripts/install-asix-dkms.sh --uninstall
 ```
+
+## After a kernel update
+
+An unattended kernel upgrade can leave `ax_usb_nic` built only for the previous
+kernel. The in-kernel `ax88179_178a` is blacklisted and the vendor udev rule forces
+USB vendor mode, so a kernel without the module boots with no driver bound and no
+network interface. The watchdog logged `iface=missing` and rebooted in a loop, yet
+a reboot cannot load a missing driver.
+
+Three protections cover this:
+- `nespc-nic-boot-guard.service` runs `nespc-nic-watchdog --boot` early each boot;
+  it waits for a driver and, if none appears, re-runs the Level 1 USB reset instead
+  of rebooting.
+- `install-asix-dkms.sh` builds and checks `ax_usb_nic` for **every** installed
+  kernel (printing `OK`/`MISSING` per kernel) and refuses vendor mode if any kernel
+  is missing; `verify.sh` repeats the check and prints the driver bound now.
+- The periodic watchdog logs `LEVEL3_SKIPPED_NO_DRIVER` and skips the reboot when
+  the device is present but no interface is bound, retrying Level 1 on a throttle.
+
+Set `ALERT_CMD` (plus `BOOT_WAIT_SEC` and `NO_DRIVER_RETRY_SEC`) in
+`/etc/default/nespc-nic-watchdog` for one report line per event. An adapter that
+offers a CDC-NCM configuration (e.g. the AX886A) falls back to the in-kernel
+`cdc_ncm` driver when the vendor module is absent.
