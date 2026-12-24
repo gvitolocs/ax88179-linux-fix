@@ -17,6 +17,27 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PATCH_FILE="${REPO_ROOT}/patches/0001-asix-v4.1.0-fix-tx-timeout-napi-pause.patch"
 
+# The boot image (initramfs) carries its own copy of the vendor-mode udev rule and
+# the modprobe blacklist, so adding or removing them under /etc changes nothing at
+# early boot until the images are rebuilt. Rebuild every kernel's image when the
+# tool exists. On the success path a failure is fatal; on a removal path it is a
+# loud warning that prints the exact command to run by hand.
+rebuild_boot_images() {
+  local severity="$1"   # "error" (install/success) or "warn" (removal)
+  command -v update-initramfs >/dev/null 2>&1 || return 0
+  if update-initramfs -u -k all; then
+    return 0
+  fi
+  if [[ "$severity" == error ]]; then
+    echo "ERROR: update-initramfs -u -k all failed; the boot images still hold the OLD vendor-mode files." >&2
+    echo "       Rebuild by hand before rebooting: sudo update-initramfs -u -k all" >&2
+    return 1
+  fi
+  echo "WARNING: update-initramfs -u -k all failed; the boot images still hold the OLD vendor-mode files." >&2
+  echo "         Run by hand: sudo update-initramfs -u -k all" >&2
+  return 0
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
   echo "ERROR: run as root (sudo $0)" >&2
   exit 1
@@ -28,6 +49,7 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   rm -rf "$SRC_DIR"
   rm -f /etc/modprobe.d/ax_usb_nic_blacklist.conf /etc/udev/rules.d/50-ax_usb_nic.rules
   depmod -a
+  rebuild_boot_images warn
   echo "Uninstalled. Re-enable mainline driver with: modprobe ax88179_178a"
   exit 0
 fi
@@ -121,6 +143,7 @@ if (( ${#missing[@]} > 0 )); then
   echo "left from a previous run); the in-kernel ax88179_178a stays usable." >&2
   rm -f /etc/modprobe.d/ax_usb_nic_blacklist.conf /etc/udev/rules.d/50-ax_usb_nic.rules
   depmod -a
+  rebuild_boot_images warn
   exit 1
 fi
 
@@ -137,6 +160,10 @@ chmod 0644 /etc/udev/rules.d/50-ax_usb_nic.rules
 install -m 0644 "${REPO_ROOT}/modprobe/ax88179-stability.conf" /etc/modprobe.d/ax88179-stability.conf
 depmod -a
 
-echo "==> Done! Update initramfs if needed and switch driver cleanly (or reboot):"
-echo "    sudo update-initramfs -u"
+# Rebuild the boot images so the vendor-mode rule + blacklist actually take effect
+# at early boot (the initramfs carries its own copy). A failure here is fatal: the
+# adapter would still come up in the old state on the next boot.
+rebuild_boot_images error || exit 1
+
+echo "==> Done! Boot images rebuilt; switch driver cleanly (or reboot):"
 echo "    sudo modprobe -r ax88179_178a && sudo modprobe ax_usb_nic"

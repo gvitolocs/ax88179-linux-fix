@@ -38,6 +38,14 @@ echo "==> Installing udev rules and modprobe configuration..."
 install -m 0644 "${REPO_ROOT}/udev/99-ax88179-stability.rules" /etc/udev/rules.d/99-ax88179-stability.rules
 install -m 0644 "${REPO_ROOT}/modprobe/ax88179-stability.conf" /etc/modprobe.d/ax88179-stability.conf
 
+# These rules/modprobe files are also baked into the initramfs, so rebuild the boot
+# images for them to apply at early boot. A failure is a loud warning (the install is
+# otherwise fine) that prints the command to run by hand.
+if command -v update-initramfs >/dev/null 2>&1; then
+  update-initramfs -u -k all \
+    || echo "WARNING: update-initramfs -u -k all failed; rebuild by hand: sudo update-initramfs -u -k all" >&2
+fi
+
 echo "==> Installing systemd watchdog service, boot guard, and timer..."
 install -m 0644 "${REPO_ROOT}/systemd/nespc-nic-watchdog.service" /etc/systemd/system/nespc-nic-watchdog.service
 install -m 0644 "${REPO_ROOT}/systemd/nespc-nic-watchdog.timer" /etc/systemd/system/nespc-nic-watchdog.timer
