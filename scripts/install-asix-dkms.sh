@@ -79,7 +79,7 @@ done
 # mode is forced, that kernel booted with no network at all. Keep the per-kernel
 # check below as well.
 if command -v apt-get >/dev/null 2>&1; then
-  distro_id="$(set +e; . /etc/os-release 2>/dev/null; printf '%s' "${ID:-}")"
+  distro_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | head -n1 | tr -d '"')"
   case "$distro_id" in
     debian) headers_meta="linux-headers-$(dpkg --print-architecture)" ;;
     ubuntu) headers_meta="linux-headers-generic" ;;
