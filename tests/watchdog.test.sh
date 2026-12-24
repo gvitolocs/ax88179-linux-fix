@@ -337,8 +337,8 @@ echo 2 > "${STATE_DIR}/fail-streak"   # next miss hits FAIL_THRESHOLD -> ESCALAT
 export NOW_EPOCH_CMD="echo 400000"
 "$WATCHDOG"
 REFLOG="$LOG_FILE"
-ALERT_BAD="${TMPDIR}/b8b/bad"; printf '#!/usr/bin/env bash\nexit 1\n' > "$ALERT_BAD"; chmod +x "$ALERT_BAD"
 make_env b8b
+ALERT_BAD="${TMPDIR}/b8b/bad"; printf '#!/usr/bin/env bash\nexit 1\n' > "$ALERT_BAD"; chmod +x "$ALERT_BAD"
 export IFACE=""; export PROBE_CMD="$FAILPROBE"; export UPTIME_SEC_CMD="echo 3600"
 export USB_SYSFS_DIR_CMD="false"
 export ALERT_CMD="$ALERT_BAD"
