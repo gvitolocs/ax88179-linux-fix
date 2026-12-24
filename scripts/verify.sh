@@ -67,20 +67,74 @@ for d in /sys/bus/usb/devices/*; do
 done
 echo "driver=${bound}"
 
+# --- shared state: is vendor mode forced, per kernel ---
+# A missing vendor module is only a problem when something forces vendor mode (the
+# in-kernel ax88179_178a is off and the device is pushed into vendor mode). Vendor
+# mode is forced if the rule is in /etc, or baked into that kernel's boot image.
+# Errors are collected from every section and reported once at the end so one
+# failure does not hide the next section.
+ERRORS=()
+ETC_VENDOR=0
+[[ -e /etc/udev/rules.d/50-ax_usb_nic.rules ]] && ETC_VENDOR=1
+HAVE_LSINITRAMFS=0
+command -v lsinitramfs >/dev/null 2>&1 && HAVE_LSINITRAMFS=1
+declare -A IMG_RULE IMG_BLACKLIST
+if (( HAVE_LSINITRAMFS )); then
+  for img in /boot/initrd.img-*; do
+    [[ -e "$img" ]] || continue
+    kver="$(basename "$img")"; kver="${kver#initrd.img-}"
+    listing="$(lsinitramfs "$img" 2>/dev/null || true)"
+    if grep -q '50-ax_usb_nic.rules' <<<"$listing"; then IMG_RULE["$kver"]=1; else IMG_RULE["$kver"]=0; fi
+    if grep -q 'ax_usb_nic_blacklist.conf' <<<"$listing"; then IMG_BLACKLIST["$kver"]=1; else IMG_BLACKLIST["$kver"]=0; fi
+  done
+fi
+
 echo
 echo "=== Per-kernel ax_usb_nic module check ==="
-missing=()
 for kdir in /lib/modules/*/; do
   kver="$(basename "$kdir")"
   if find "$kdir" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q .; then
     echo "OK ${kver}"
+    continue
+  fi
+  echo "MISSING ${kver}"
+  forced=()
+  (( ETC_VENDOR )) && forced+=("/etc/udev/rules.d/50-ax_usb_nic.rules")
+  [[ "${IMG_RULE[$kver]:-0}" == 1 ]] && forced+=("the boot image for ${kver}")
+  if (( ${#forced[@]} > 0 )); then
+    ERRORS+=("ax_usb_nic module MISSING for ${kver} but vendor mode is forced (${forced[*]}); this kernel boots with NO network")
   else
-    echo "MISSING ${kver}"
-    missing+=("$kver")
+    echo "INFO ${kver}: no ax_usb_nic module; vendor mode is not forced, an in-kernel driver is used"
   fi
 done
-if (( ${#missing[@]} > 0 )); then
-  echo "ERROR: ax_usb_nic is MISSING for installed kernel(s): ${missing[*]}" >&2
-  echo "With the in-kernel ax88179_178a driver blacklisted and vendor mode forced, these kernels boot with NO network at all." >&2
+
+echo
+echo "=== Boot images ==="
+if (( ! HAVE_LSINITRAMFS )); then
+  echo "lsinitramfs not available; skipping boot image checks"
+else
+  yesno() { [[ "$1" == 1 ]] && echo yes || echo no; }
+  for img in /boot/initrd.img-*; do
+    [[ -e "$img" ]] || continue
+    kver="$(basename "$img")"; kver="${kver#initrd.img-}"
+    rule="${IMG_RULE[$kver]:-0}"; bl="${IMG_BLACKLIST[$kver]:-0}"
+    has_mod=1
+    find "/lib/modules/${kver}" -name 'ax_usb_nic.ko*' -print 2>/dev/null | grep -q . || has_mod=0
+    echo "kernel ${kver}: 50-ax_usb_nic.rules=$(yesno "$rule") ax_usb_nic_blacklist.conf=$(yesno "$bl")"
+    # image forces vendor mode at early boot but the module is absent for it
+    if [[ "$rule" == 1 && "$has_mod" == 0 ]]; then
+      ERRORS+=("boot image for ${kver} forces vendor mode but ${kver} has no ax_usb_nic module; fix: sudo update-initramfs -u -k ${kver}")
+    fi
+    # image and /etc disagree about the vendor-mode rule
+    if [[ "$rule" != "$ETC_VENDOR" ]]; then
+      ERRORS+=("boot image for ${kver} and /etc disagree on the vendor-mode rule (image=$(yesno "$rule"), /etc=$(yesno "$ETC_VENDOR")); fix: sudo update-initramfs -u -k ${kver}")
+    fi
+  done
+fi
+
+echo
+if (( ${#ERRORS[@]} > 0 )); then
+  for e in "${ERRORS[@]}"; do echo "ERROR: ${e}" >&2; done
   exit 1
 fi
+echo "verify.sh: all checks passed"
