@@ -38,13 +38,25 @@ echo "==> Installing udev rules and modprobe configuration..."
 install -m 0644 "${REPO_ROOT}/udev/99-ax88179-stability.rules" /etc/udev/rules.d/99-ax88179-stability.rules
 install -m 0644 "${REPO_ROOT}/modprobe/ax88179-stability.conf" /etc/modprobe.d/ax88179-stability.conf
 
-echo "==> Installing systemd watchdog service and timer..."
+# These rules/modprobe files are also baked into the initramfs, so rebuild the boot
+# images for them to apply at early boot. Remember a failure: the install itself is
+# otherwise fine and continues, but the script must end non-zero with the exact
+# command to run by hand as its last line.
+INITRAMFS_FAILED=0
+if command -v update-initramfs >/dev/null 2>&1; then
+  update-initramfs -u -k all \
+    || { echo "WARNING: update-initramfs -u -k all failed; boot images still hold the OLD rules." >&2; INITRAMFS_FAILED=1; }
+fi
+
+echo "==> Installing systemd watchdog service, boot guard, and timer..."
 install -m 0644 "${REPO_ROOT}/systemd/nespc-nic-watchdog.service" /etc/systemd/system/nespc-nic-watchdog.service
 install -m 0644 "${REPO_ROOT}/systemd/nespc-nic-watchdog.timer" /etc/systemd/system/nespc-nic-watchdog.timer
+install -m 0644 "${REPO_ROOT}/systemd/nespc-nic-boot-guard.service" /etc/systemd/system/nespc-nic-boot-guard.service
 
 udevadm control --reload-rules
 systemctl daemon-reload
 systemctl enable --now nespc-nic-watchdog.timer
+systemctl enable nespc-nic-boot-guard.service
 
 # Immediately tune any currently attached AX88179 interface
 for d in /sys/bus/usb/devices/*; do
@@ -64,3 +76,10 @@ if (( WITH_DKMS == 1 )); then
 fi
 
 echo "==> Installation complete. Run ./scripts/verify.sh to inspect live NIC state."
+
+if (( INITRAMFS_FAILED == 1 )); then
+  echo "Boot images were NOT rebuilt; the new udev/modprobe files are inactive at early" >&2
+  echo "boot until you run, as the last line below:" >&2
+  echo "sudo update-initramfs -u -k all"
+  exit 1
+fi

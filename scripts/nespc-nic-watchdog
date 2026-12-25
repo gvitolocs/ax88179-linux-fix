@@ -10,11 +10,32 @@ set -euo pipefail
 #   Level 3: Cooldown-guarded graceful reboot (heals silicon lockups that
 #            survive software USB resets), guarded by MIN_UPTIME_SEC and
 #            persistent REBOOT_COOLDOWN_SEC to prevent boot loops.
+#            When the device is on the bus but no interface is bound under any
+#            matching device, reboot at most NO_DRIVER_MAX_REBOOTS times, then skip
+#            (LEVEL3_SKIPPED_NO_DRIVER) and retry Level 1 on a throttle instead.
+#
+# Boot mode ("--boot", run once early by nespc-nic-boot-guard.service): waits up to
+# BOOT_WAIT_SEC for the device and a driver, then re-runs Level 1 once and waits
+# BOOT_SETTLE_SEC for the interface. It never reboots, never touches the
+# fail-streak/level files, and always exits 0 so a failed boot guard cannot break
+# the boot.
+#
+# Optional settings read from /etc/default/nespc-nic-watchdog (KEY=value):
+#   BOOT_WAIT_SEC        seconds to wait for device+driver in --boot (default 8)
+#   BOOT_SETTLE_SEC      seconds to wait for an interface after Level 1 in --boot
+#                        (default 15)
+#   NO_DRIVER_RETRY_SEC  min seconds between Level 1 retries while no interface is
+#                        bound and the reboot budget is spent (default 300)
+#   NO_DRIVER_MAX_REBOOTS max Level 3 reboots tried while no interface is bound
+#                        (default 1)
+#   ALERT_CMD            report hook: ONE executable path called with one argument
+#                        (the event line); no options - wrap it in your own script
+#                        if you need some. Runs under `timeout -k 2 N`.
 
 CONFIG_FILE="${WATCHDOG_CONFIG:-/etc/default/nespc-nic-watchdog}"
 if [[ -r "$CONFIG_FILE" ]]; then
   # shellcheck disable=SC1090
-  source "$CONFIG_FILE"
+  source "$CONFIG_FILE" || true
 fi
 
 USB_VID="${USB_VID:-0b95}"
@@ -25,8 +46,14 @@ FAIL_THRESHOLD="${FAIL_THRESHOLD:-3}"
 MIN_UPTIME_SEC="${MIN_UPTIME_SEC:-600}"
 REBOOT_COOLDOWN_SEC="${REBOOT_COOLDOWN_SEC:-1800}"
 POST_RESET_SETTLE_SEC="${POST_RESET_SETTLE_SEC:-15}"
+BOOT_WAIT_SEC="${BOOT_WAIT_SEC:-8}"
+BOOT_SETTLE_SEC="${BOOT_SETTLE_SEC:-15}"
+NO_DRIVER_RETRY_SEC="${NO_DRIVER_RETRY_SEC:-300}"
+NO_DRIVER_MAX_REBOOTS="${NO_DRIVER_MAX_REBOOTS:-1}"
+ALERT_CMD="${ALERT_CMD:-}"
 STATE_DIR="${STATE_DIR:-/var/lib/nespc-nic-watchdog}"
 LOG_FILE="${LOG_FILE:-/var/log/nespc-nic-watchdog.log}"
+USB_DEVICES_DIR="${USB_DEVICES_DIR:-/sys/bus/usb/devices}"
 
 # Test hooks (overridable by tests/watchdog.test.sh)
 PROBE_CMD="${PROBE_CMD:-}"
@@ -35,12 +62,18 @@ LEVEL2_CMD="${LEVEL2_CMD:-}"
 REBOOT_CMD="${REBOOT_CMD:-systemctl reboot}"
 NOW_EPOCH_CMD="${NOW_EPOCH_CMD:-}"
 UPTIME_SEC_CMD="${UPTIME_SEC_CMD:-}"
+USB_SYSFS_DIR_CMD="${USB_SYSFS_DIR_CMD:-}"
+DRIVER_NAME_CMD="${DRIVER_NAME_CMD:-}"
+ALERT_TIMEOUT_SEC="${ALERT_TIMEOUT_SEC:-10}"
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
 FAIL_FILE="${STATE_DIR}/fail-streak"
 LEVEL_FILE="${STATE_DIR}/level-tried"
 LAST_REBOOT_FILE="${STATE_DIR}/last-reboot"
 LAST_RESET_FILE="${STATE_DIR}/last-reset"
+LAST_NO_DRIVER_RETRY_FILE="${STATE_DIR}/last-no-driver-retry"
+NO_DRIVER_ALERTED_FILE="${STATE_DIR}/no-driver-alerted"
+NO_DRIVER_REBOOTS_FILE="${STATE_DIR}/no-driver-reboots"
 
 log() {
   local ts msg
@@ -51,6 +84,38 @@ log() {
     printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
   fi
   logger -t nespc-nic-watchdog "$*" 2>/dev/null || true
+}
+
+# Fall back to a sane default for any non-negative-integer setting, with a log line.
+normalize_int() {
+  local name="$1" def="$2" val
+  val="${!name}"
+  if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    log "BAD_SETTING: ${name}=${val}, using ${def}"
+    printf -v "$name" '%s' "$def"
+  fi
+}
+normalize_int FAIL_THRESHOLD 3
+normalize_int MIN_UPTIME_SEC 600
+normalize_int REBOOT_COOLDOWN_SEC 1800
+normalize_int POST_RESET_SETTLE_SEC 15
+normalize_int BOOT_WAIT_SEC 8
+normalize_int BOOT_SETTLE_SEC 15
+normalize_int NO_DRIVER_RETRY_SEC 300
+normalize_int NO_DRIVER_MAX_REBOOTS 1
+
+# Report hook: runs ALERT_CMD with a single line of text (the same text the log
+# gets, minus the timestamp), killed hard if it hangs. Returns 1 when the command
+# failed, timed out or was absent (still logging ALERT_FAILED); callers that must
+# not be affected call it as `alert "$msg" || true`.
+alert() {
+  [[ -n "$ALERT_CMD" ]] || return 0
+  local line="$*"
+  if timeout -k 2 "$ALERT_TIMEOUT_SEC" "$ALERT_CMD" "$line" >/dev/null 2>&1; then
+    return 0
+  fi
+  log "ALERT_FAILED: ${line}"
+  return 1
 }
 
 now_epoch() {
@@ -85,17 +150,33 @@ write_int() {
   printf '%s\n' "$val" > "$f"
 }
 
-find_usb_sysfs_dir() {
-  local d vid pid
-  for d in /sys/bus/usb/devices/*; do
+# Echo every matching USB device directory (one per line); return 0 if any found.
+find_usb_sysfs_dirs() {
+  if [[ -n "$USB_SYSFS_DIR_CMD" ]]; then
+    eval "$USB_SYSFS_DIR_CMD"
+    return $?
+  fi
+  local d vid pid found=0
+  for d in "$USB_DEVICES_DIR"/*; do
     [[ -r "${d}/idVendor" && -r "${d}/idProduct" ]] || continue
     vid="$(tr -d '[:space:]' < "${d}/idVendor")"
     pid="$(tr -d '[:space:]' < "${d}/idProduct")"
     if [[ "$vid" == "$USB_VID" && "$pid" == "$USB_PID" ]]; then
-      echo "$d"
-      return 0
+      printf '%s\n' "$d"
+      found=1
     fi
   done
+  return "$((1 - found))"
+}
+
+# Echo the first matching USB device directory (empty + return 1 when none).
+find_usb_sysfs_dir() {
+  local first
+  first="$(find_usb_sysfs_dirs 2>/dev/null | head -n1 || true)"
+  if [[ -n "$first" ]]; then
+    printf '%s\n' "$first"
+    return 0
+  fi
   return 1
 }
 
@@ -115,6 +196,71 @@ find_iface() {
     done
   fi
   return 1
+}
+
+# Basename of the driver symlink of the USB interface directory (the one holding
+# net/); DRIVER_NAME_CMD overrides it; "none" when it cannot be read.
+driver_name() {
+  local intf_dir="$1" link
+  if [[ -n "$DRIVER_NAME_CMD" ]]; then
+    eval "$DRIVER_NAME_CMD"
+    return 0
+  fi
+  link="$(readlink -f "${intf_dir}/driver" 2>/dev/null || true)"
+  if [[ -n "$link" ]]; then
+    basename "$link"
+  else
+    echo none
+  fi
+}
+
+# True when at least one network interface is bound under the given USB dir.
+iface_present_under() {
+  local usb_dir="$1" net_dir
+  for net_dir in "${usb_dir}"/*:*/net/*; do
+    [[ -e "$net_dir" && -d "$net_dir" ]] && return 0
+  done
+  return 1
+}
+
+# Echoes "iface=<name> driver=<driver>" for the first interface under the USB
+# dir, or returns 1 when none is bound.
+iface_and_driver() {
+  local usb_dir="$1" net_dir
+  for net_dir in "${usb_dir}"/*:*/net/*; do
+    [[ -d "$net_dir" ]] || continue
+    printf 'iface=%s driver=%s' "$(basename "$net_dir")" "$(driver_name "${net_dir%/net/*}")"
+    return 0
+  done
+  return 1
+}
+
+# Same, scanning every device in the newline list $1.
+iface_and_driver_any() {
+  local dirs="$1" d desc
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    desc="$(iface_and_driver "$d" || true)"
+    if [[ -n "$desc" ]]; then
+      printf '%s' "$desc"
+      return 0
+    fi
+  done <<< "$dirs"
+  return 1
+}
+
+# True when at least one matching device is on the bus AND none of them has a
+# bound network interface. False when no device is present, or when any device
+# already has an interface.
+no_iface_any_device() {
+  local dirs d
+  dirs="$(find_usb_sysfs_dirs 2>/dev/null || true)"
+  [[ -n "$dirs" ]] || return 1
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    iface_present_under "$d" && return 1
+  done <<< "$dirs"
+  return 0
 }
 
 probe_targets() {
@@ -210,8 +356,73 @@ finally:
   return 0
 }
 
+boot_mode() {
+  local dirs desc usb_dir waited=0 msg
+  # Wait for the device itself (not only its interface) and for a driver to bind,
+  # checking once a second up to BOOT_WAIT_SEC.
+  while :; do
+    dirs="$(find_usb_sysfs_dirs 2>/dev/null || true)"
+    if [[ -n "$dirs" ]]; then
+      desc="$(iface_and_driver_any "$dirs" || true)"
+      if [[ -n "$desc" ]]; then
+        log "BOOT_OK: $desc"
+        return 0
+      fi
+    fi
+    (( waited >= BOOT_WAIT_SEC )) && break
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  if [[ -z "$dirs" ]]; then
+    log "BOOT_NO_DEVICE: ${USB_VID}:${USB_PID} not present on the USB bus"
+    return 0
+  fi
+
+  usb_dir="$(printf '%s\n' "$dirs" | head -n1)"
+  msg="BOOT_NO_IFACE: no driver bound to ${usb_dir}"
+  log "$msg"
+  alert "$msg" || true
+
+  do_level1_reset || true
+  write_int "$LAST_RESET_FILE" "$(now_epoch)" 2>/dev/null || true
+
+  # Re-resolve the device on every poll (re-enumeration can move it) and accept an
+  # interface under any matching device; wait up to BOOT_SETTLE_SEC.
+  desc="$(wait_for_iface_any "$BOOT_SETTLE_SEC" || true)"
+  if [[ -n "$desc" ]]; then
+    msg="BOOT_RECOVERED: $desc"
+    log "$msg"
+    alert "$msg" || true
+  else
+    msg="BOOT_FAILED: still no interface after Level 1"
+    log "$msg"
+    alert "$msg" || true
+  fi
+  return 0
+}
+
+# Poll for an interface under any matching device, re-resolving each second.
+wait_for_iface_any() {
+  local limit="$1" dirs desc waited=0
+  while :; do
+    dirs="$(find_usb_sysfs_dirs 2>/dev/null || true)"
+    if [[ -n "$dirs" ]]; then
+      desc="$(iface_and_driver_any "$dirs" || true)"
+      if [[ -n "$desc" ]]; then
+        printf '%s' "$desc"
+        return 0
+      fi
+    fi
+    (( waited >= limit )) && return 1
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 main() {
   local now up last_reset iface fail_streak level_tried last_reboot since_reboot
+  local msg usb_dir last_retry no_iface no_driver_reboots
 
   now="$(now_epoch)"
   up="$(uptime_sec)"
@@ -229,10 +440,16 @@ main() {
     fail_streak="$(read_int "$FAIL_FILE" 0)"
     level_tried="$(read_int "$LEVEL_FILE" 0)"
     if (( fail_streak > 0 || level_tried > 0 )); then
-      log "RECOVERED: LAN probe succeeded on ${iface:-default} (previous streak=${fail_streak}, level=${level_tried})"
+      msg="RECOVERED: LAN probe succeeded on ${iface:-default} (previous streak=${fail_streak}, level=${level_tried})"
+      log "$msg"
+      if (( fail_streak >= FAIL_THRESHOLD )); then
+        alert "$msg" || true
+      fi
     fi
     write_int "$FAIL_FILE" 0
     write_int "$LEVEL_FILE" 0
+    write_int "$NO_DRIVER_ALERTED_FILE" 0
+    write_int "$NO_DRIVER_REBOOTS_FILE" 0
     exit 0
   fi
 
@@ -246,21 +463,51 @@ main() {
   fi
 
   if (( level_tried == 0 )); then
-    log "ESCALATE_L1: attempting USB sysfs authorized 0->1 reset"
+    msg="ESCALATE_L1: attempting USB sysfs authorized 0->1 reset"
+    log "$msg"
+    alert "$msg" || true
     do_level1_reset || true
     write_int "$FAIL_FILE" 0
     write_int "$LEVEL_FILE" 1
     write_int "$LAST_RESET_FILE" "$now"
+    write_int "$NO_DRIVER_ALERTED_FILE" 0
     exit 0
   fi
 
   if (( level_tried == 1 )); then
-    log "ESCALATE_L2: Level 1 did not heal; attempting USBDEVFS_RESET + module reload"
+    msg="ESCALATE_L2: Level 1 did not heal; attempting USBDEVFS_RESET + module reload"
+    log "$msg"
+    alert "$msg" || true
     do_level2_reset || true
     write_int "$FAIL_FILE" 0
     write_int "$LEVEL_FILE" 2
     write_int "$LAST_RESET_FILE" "$now"
+    write_int "$NO_DRIVER_ALERTED_FILE" 0
     exit 0
+  fi
+
+  # No interface under any present device: allow a reboot (it may heal a dropped
+  # netdev while a driver still exists) at most NO_DRIVER_MAX_REBOOTS times, then
+  # stop rebooting for this state and retry Level 1 on a throttle instead.
+  no_iface=0
+  if no_iface_any_device; then
+    no_iface=1
+    no_driver_reboots="$(read_int "$NO_DRIVER_REBOOTS_FILE" 0)"
+    if (( no_driver_reboots >= NO_DRIVER_MAX_REBOOTS )); then
+      # Skip Level 3. Log, alert and retry Level 1 only on a throttle tick.
+      last_retry="$(read_int "$LAST_NO_DRIVER_RETRY_FILE" 0)"
+      if (( now < last_retry )) || (( now - last_retry >= NO_DRIVER_RETRY_SEC )); then
+        msg="LEVEL3_SKIPPED_NO_DRIVER: device present, no interface; a reboot cannot load a missing driver (reboots tried=${no_driver_reboots})"
+        log "$msg"
+        if (( $(read_int "$NO_DRIVER_ALERTED_FILE" 0) == 0 )) && alert "$msg"; then
+          write_int "$NO_DRIVER_ALERTED_FILE" 1
+        fi
+        write_int "$LAST_NO_DRIVER_RETRY_FILE" "$now"
+        do_level1_reset || true
+      fi
+      exit 0
+    fi
+    # Budget not spent: fall through to Level 3 (uptime + cooldown guards unchanged).
   fi
 
   # Level 3: Cooldown-guarded graceful reboot (anti-boot-loop invariants)
@@ -276,12 +523,28 @@ main() {
     exit 0
   fi
 
-  log "ESCALATE_L3_REBOOT: Levels 1 & 2 failed (likely silicon lockup); uptime=${up}s, since_last_reboot=${since_reboot}s -> rebooting"
+  msg="ESCALATE_L3_REBOOT: Levels 1 & 2 failed (likely silicon lockup); uptime=${up}s, since_last_reboot=${since_reboot}s -> rebooting"
+  log "$msg"
+  alert "$msg" || true
   write_int "$LAST_REBOOT_FILE" "$now"
   write_int "$FAIL_FILE" 0
   write_int "$LEVEL_FILE" 0
+  write_int "$NO_DRIVER_ALERTED_FILE" 0
+  if (( no_iface == 1 )); then
+    write_int "$NO_DRIVER_REBOOTS_FILE" $(( no_driver_reboots + 1 ))
+  fi
   sync
   eval "$REBOOT_CMD"
 }
 
-main "$@"
+case "${1:-}" in
+  --boot)
+    # A failed boot guard must never fail the boot: run in a subshell with errexit
+    # off and always exit 0.
+    ( set +e; boot_mode ) || true
+    exit 0
+    ;;
+  *)
+    main "$@"
+    ;;
+esac

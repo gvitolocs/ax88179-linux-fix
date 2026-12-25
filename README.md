@@ -61,8 +61,10 @@ sudo apt-get update && sudo apt-get install -y build-essential dkms git ethtool 
 git clone https://github.com/gvitolocs/ax88179-linux-fix.git
 cd ax88179-linux-fix
 sudo ./scripts/install.sh --with-dkms
-sudo update-initramfs -u
 ```
+
+`install.sh` rebuilds the boot images itself; if that rebuild fails it finishes the install
+but exits non-zero and prints the exact `update-initramfs` command to run by hand.
 
 ### Option B: Watchdog + Hardened Tuning Only (Keep Current Kernel Driver)
 
@@ -92,3 +94,37 @@ Inspect live driver, `bcdDevice`, USB speed, offloads, pause state, and watchdog
 ```bash
 sudo ./scripts/install-asix-dkms.sh --uninstall
 ```
+
+## After a kernel update
+
+An unattended kernel upgrade can leave `ax_usb_nic` built only for the previous
+kernel. The in-kernel `ax88179_178a` is blacklisted and the vendor udev rule forces
+USB vendor mode, so a kernel without the module boots with no driver bound and no
+network interface. The watchdog logged `iface=missing` and rebooted in a loop, yet
+a reboot cannot load a missing driver.
+
+Three protections cover this:
+- `nespc-nic-boot-guard.service` runs `nespc-nic-watchdog --boot` early each boot;
+  it waits for a driver and, if none appears, re-runs the Level 1 USB reset instead
+  of rebooting.
+- `install-asix-dkms.sh` builds and checks `ax_usb_nic` for **every** installed
+  kernel (printing `OK`/`MISSING` per kernel) and refuses vendor mode if any kernel
+  is missing; `verify.sh` repeats the check and prints the driver bound now.
+- The periodic watchdog logs `LEVEL3_SKIPPED_NO_DRIVER` and skips the reboot when
+  the device is present but no interface is bound, retrying Level 1 on a throttle.
+
+Set `ALERT_CMD` in `/etc/default/nespc-nic-watchdog` to receive one report line per
+event. It is a **single executable path called with one argument** (the event line) —
+no options are parsed, so wrap it in your own script if you need any. Tune the other
+guardrails there too: `BOOT_WAIT_SEC` / `BOOT_SETTLE_SEC` (how long `--boot` waits for
+the device and then for an interface after its Level 1 reset), and `NO_DRIVER_RETRY_SEC`
+/ `NO_DRIVER_MAX_REBOOTS` (the periodic path tries up to `NO_DRIVER_MAX_REBOOTS` reboots
+to heal a dropped netdev, then only logs `LEVEL3_SKIPPED_NO_DRIVER` and retries Level 1
+every `NO_DRIVER_RETRY_SEC`). An adapter that offers a CDC-NCM configuration (e.g. the
+AX886A) falls back to the in-kernel `cdc_ncm` driver when the vendor module is absent.
+
+Each boot image (initramfs) keeps its own copy of the vendor-mode rule and the
+blacklist, so both installers rebuild it after changing those files; `install.sh` still
+completes if the rebuild fails but ends non-zero with the exact command to run by hand.
+`scripts/verify.sh` reports any boot image that still forces vendor mode (or the
+blacklist) for a kernel that has no `ax_usb_nic` module.
